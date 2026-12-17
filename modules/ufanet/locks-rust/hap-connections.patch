@@ -1,0 +1,152 @@
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -3,4 +3,5 @@
+ use serde_json::Value;
+ use std::fmt::Debug;
++use std::sync::{Arc, Weak};
+ use uuid::Uuid;
+
+@@ -12,11 +13,14 @@
+ }
+
++type Listener = dyn Fn(&Event) -> BoxFuture<()> + Send + Sync;
++
+ #[derive(Default)]
+ pub struct EventEmitter {
++    connections: Vec<Weak<Listener>>,
+     listeners: Vec<Box<dyn (Fn(&Event) -> BoxFuture<()>) + Send + Sync>>,
+ }
+
+ impl EventEmitter {
+-    pub fn new() -> EventEmitter { EventEmitter { listeners: vec![] } }
++    pub fn new() -> EventEmitter { Self::default() }
+
+     pub fn add_listener(&mut self, listener: Box<dyn (Fn(&Event) -> BoxFuture<()>) + Send + Sync>) {
+@@ -24,8 +28,18 @@
+     }
+
++    // A socket owns its callback. The emitter must not keep the channel,
++    // subscription list or task waker alive after that connection is gone.
++    pub(crate) fn connection(&mut self, listener: Arc<Listener>) -> Arc<Listener> {
++        self.connections.retain(|entry| entry.strong_count() != 0);
++        self.connections.push(Arc::downgrade(&listener));
++        listener
++    }
++
+     pub async fn emit(&self, event: &Event) {
+         debug!("emitting event: {:?}", event);
+
+-        join_all(self.listeners.iter().map(|listener| listener(&event))).await;
++        let live: Vec<_> = self.connections.iter().filter_map(Weak::upgrade).collect();
++        let permanent = self.listeners.iter().map(|listener| listener(event));
++        join_all(permanent.chain(live.iter().map(|listener| listener(event)))).await;
+     }
+ }
+--- a/src/transport/http/server.rs
++++ b/src/transport/http/server.rs
+@@ -1,5 +1,5 @@
+ use futures::{
+     channel::oneshot,
+-    future::{self, BoxFuture, Future, FutureExt, TryFutureExt},
++    future::{self, BoxFuture, Future, FutureExt},
+     lock::Mutex,
+ };
+@@ -39,5 +39,5 @@
+             Status,
+         },
+-        tcp::{EncryptedStream, Session, StreamWrapper},
++        tcp::{EncryptedStream, Session},
+     },
+     Error,
+@@ -322,4 +322,5 @@
+             mdns_responder.lock().await.update_records().await;
+
++            let capacity = Arc::new(tokio::sync::Semaphore::new(16));
+             loop {
+                 let (stream, _socket_addr) = listener.accept().await?;
+@@ -327,18 +328,11 @@
+                 debug!("incoming TCP stream from {}", stream.peer_addr()?);
+
+-                let (
+-                    encrypted_stream,
+-                    stream_incoming,
+-                    stream_outgoing,
+-                    session_sender,
+-                    incoming_waker,
+-                    outgoing_waker,
+-                ) = EncryptedStream::new(stream);
+-                let stream_wrapper =
+-                    StreamWrapper::new(stream_incoming, stream_outgoing.clone(), incoming_waker, outgoing_waker.clone());
++                let Ok(permit) = capacity.clone().try_acquire_owned() else { continue; };
++                let (transport, stream_outgoing, session_sender) = EncryptedStream::new(stream);
++                let (cancel, registration) = future::AbortHandle::new_pair();
+                 let event_subscriptions = Arc::new(Mutex::new(vec![]));
+
+                 let api = Api::new(
+-                    encrypted_stream.controller_id.clone(),
++                    transport.controller_id.clone(),
+                     event_subscriptions.clone(),
+                     config.clone(),
+@@ -350,32 +344,22 @@
+                 );
+
+-                event_emitter.lock().await.add_listener(Box::new(move |event| {
++                let subscription = event_emitter.lock().await.connection(Arc::new(move |event| {
+                     let event_subscriptions_ = event_subscriptions.clone();
+                     let stream_outgoing_ = stream_outgoing.clone();
+-                    let outgoing_waker_ = outgoing_waker.clone();
++                    let cancel = cancel.clone();
+                     async move {
+                         match *event {
+                             Event::CharacteristicValueChanged { aid, iid, ref value } => {
+-                                let mut dropped_subscriptions = vec![];
+-                                for (i, &(s_aid, s_iid)) in event_subscriptions_.lock().await.iter().enumerate() {
+-                                    if s_aid == aid && s_iid == iid {
+-                                        let event = EventObject {
+-                                            aid,
+-                                            iid,
+-                                            value: value.clone(),
+-                                        };
+-                                        let event_res =
+-                                            event_response(vec![event]).expect("couldn't create event response");
+-                                        if stream_outgoing_.unbounded_send(event_res).is_err() {
+-                                            dropped_subscriptions.push(i);
+-                                        } else if let Some(waker) = outgoing_waker_.lock().unwrap().take() {
+-                                            waker.wake();
+-                                        }
++                                if event_subscriptions_.lock().await.contains(&(aid, iid)) {
++                                    let event = EventObject { aid, iid, value: value.clone() };
++                                    // Never hold the emitter lock waiting for a stalled client.
++                                    // Disconnect on overflow so HomeKit can resubscribe.
++                                    match event_response(vec![event]) {
++                                        Ok(message) if message.len() <= 4096 => {
++                                            if stream_outgoing_.try_send(message).is_err() { cancel.abort(); }
++                                        },
++                                        _ => cancel.abort(),
+                                     }
+                                 }
+-                                let mut ev = event_subscriptions_.lock().await;
+-                                for s in dropped_subscriptions {
+-                                    ev.remove(s);
+-                                }
+                             },
+                             _ => {},
+@@ -391,9 +375,12 @@
+                 http.http1_preserve_header_case(true);
+
+-                tokio::spawn(encrypted_stream.map_err(|e| error!("{:?}", e)).map(|_| ()));
+-                tokio::spawn(
+-                    http.serve_connection(stream_wrapper, api)
+-                        .map_err(|e| error!("{:?}", e))
+-                        .map(|_| ()),
+-                );
++                http.http1_writev(true);
++                let connection = future::Abortable::new(http.serve_connection(transport, api), registration);
++                tokio::spawn(async move {
++                    let _permit = permit;
++                    let _subscription = subscription;
++                    if let Ok(Err(e)) = connection.await {
++                        error!("{:?}", e);
++                    }
++                });
+             }

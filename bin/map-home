@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Create read-only aliases from Apple Home without replacing an owner's map."""
+import json
+from pathlib import Path
+import os
+import subprocess
+import sys
+
+os.umask(0o077)
+dest = Path(__file__).resolve().parents[1] / "config/home-devices.json"
+dest.parent.mkdir(mode=0o700, exist_ok=True)
+if dest.exists():
+    sys.exit("Map exists. Review config/home-devices.json before moving it aside.")
+rows = json.loads(subprocess.check_output(["homeclaw-cli", "list", "--json"], timeout=45))
+if not isinstance(rows, list) or not rows:
+    sys.exit("No accessories. Check HomeClaw and Home access.")
+devices = {f"device-{i}": dict(id=item["id"], room=item.get("room"), name=item["name"], writable=[])
+           for i, item in enumerate(rows, 1)}
+with dest.open("x") as f:
+    json.dump({"devices": devices}, f, ensure_ascii=False, indent=2)
+print(f"Mapped {len(devices)} accessories for reading. Run ./bin/home devices")

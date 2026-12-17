@@ -1,0 +1,6 @@
+condition,seconds,rtp_packets,reordered,long_gaps,sender_cpu_s
+previous,90,43870,1,0,8.940
+pace_every_fragment,90,43345,3,0,8.960
+candidate,115,55641,0,0,10.964
+candidate_with_load,118,57471,0,0,11.380
+candidate_installed,120,58141,0,0,11.428

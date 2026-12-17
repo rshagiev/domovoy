@@ -1,0 +1,353 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+Usage:
+  ./bin/mac-app screens
+  ./bin/mac-app apps [query]
+  ./bin/mac-app windows <app-query>
+  ./bin/mac-app focus <app-query>
+  ./bin/mac-app move <app-query> [display-query] [margin]
+  ./bin/mac-app place <app-query> [display-query] [full|left|right|top|bottom|center] [margin]
+  ./bin/mac-app ax-dump <app-query> [depth]
+  ./bin/mac-app press <app-query> <button-text>
+
+Defaults:
+  display-query: Living Room
+  margin: 40
+
+Notes:
+  App matching checks localized app name and bundle id.
+  Display matching checks NSScreen localizedName, so "Living Room" matches "Living Room (AirPlay)".
+EOF
+}
+
+case "${1:-}" in
+  screens|apps|windows|focus|move|place|ax-dump|press)
+    ;;
+  -h|--help|"")
+    usage
+    exit 0
+    ;;
+  *)
+    echo "Unknown command: ${1:-}" >&2
+    usage
+    exit 1
+    ;;
+esac
+
+swift - "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}" <<'SWIFT'
+import Foundation
+import AppKit
+import ApplicationServices
+import CoreGraphics
+
+let command = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : ""
+let arg1 = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : ""
+let arg2 = CommandLine.arguments.count > 3 ? CommandLine.arguments[3] : ""
+let arg3 = CommandLine.arguments.count > 4 ? CommandLine.arguments[4] : ""
+let arg4 = CommandLine.arguments.count > 5 ? CommandLine.arguments[5] : ""
+
+func jsonEscape(_ value: String) -> String {
+    var escaped = ""
+    for scalar in value.unicodeScalars {
+        switch scalar {
+        case "\"": escaped += "\\\""
+        case "\\": escaped += "\\\\"
+        case "\n": escaped += "\\n"
+        case "\r": escaped += "\\r"
+        case "\t": escaped += "\\t"
+        default: escaped.unicodeScalars.append(scalar)
+        }
+    }
+    return escaped
+}
+
+func q(_ value: String) -> String {
+    return "\"\(jsonEscape(value))\""
+}
+
+func requireArg(_ value: String, _ name: String) {
+    if value.isEmpty {
+        print("{\"ok\":false,\"error\":\"missing-argument\",\"argument\":\(q(name))}")
+        exit(64)
+    }
+}
+
+func attr(_ el: AXUIElement, _ name: String) -> AnyObject? {
+    var value: AnyObject?
+    let err = AXUIElementCopyAttributeValue(el, name as CFString, &value)
+    return err == .success ? value : nil
+}
+
+func setAttr(_ el: AXUIElement, _ name: String, _ value: AXValue) -> Bool {
+    return AXUIElementSetAttributeValue(el, name as CFString, value) == .success
+}
+
+func text(_ value: AnyObject?) -> String {
+    guard let value = value else { return "" }
+    return String(describing: value)
+}
+
+func children(_ el: AXUIElement) -> [AXUIElement] {
+    return (attr(el, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+}
+
+func find(_ el: AXUIElement, where pred: (AXUIElement) -> Bool) -> AXUIElement? {
+    if pred(el) { return el }
+    for child in children(el) {
+        if let found = find(child, where: pred) {
+            return found
+        }
+    }
+    return nil
+}
+
+func press(_ el: AXUIElement) -> Bool {
+    return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+}
+
+func axPoint(_ value: CGPoint) -> AXValue {
+    var value = value
+    return AXValueCreate(.cgPoint, &value)!
+}
+
+func axSize(_ value: CGSize) -> AXValue {
+    var value = value
+    return AXValueCreate(.cgSize, &value)!
+}
+
+func readPoint(_ value: AnyObject?) -> CGPoint? {
+    guard let value = value, CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .cgPoint else {
+        return nil
+    }
+    var point = CGPoint.zero
+    AXValueGetValue(value as! AXValue, .cgPoint, &point)
+    return point
+}
+
+func readSize(_ value: AnyObject?) -> CGSize? {
+    guard let value = value, CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .cgSize else {
+        return nil
+    }
+    var size = CGSize.zero
+    AXValueGetValue(value as! AXValue, .cgSize, &size)
+    return size
+}
+
+func matchingApps(_ query: String) -> [NSRunningApplication] {
+    let apps = NSWorkspace.shared.runningApplications
+        .filter { $0.activationPolicy == .regular || $0.localizedName != nil }
+        .filter {
+            let name = $0.localizedName ?? ""
+            let bundle = $0.bundleIdentifier ?? ""
+            return query.isEmpty ||
+                name.localizedCaseInsensitiveContains(query) ||
+                bundle.localizedCaseInsensitiveContains(query)
+        }
+    return apps.sorted {
+        ($0.localizedName ?? "").localizedCaseInsensitiveCompare($1.localizedName ?? "") == .orderedAscending
+    }
+}
+
+func requireApp(_ query: String) -> NSRunningApplication {
+    let apps = matchingApps(query)
+    if let exact = apps.first(where: {
+        ($0.localizedName ?? "").localizedCaseInsensitiveCompare(query) == .orderedSame ||
+        ($0.bundleIdentifier ?? "").localizedCaseInsensitiveCompare(query) == .orderedSame
+    }) {
+        return exact
+    }
+    if let first = apps.first {
+        return first
+    }
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    process.arguments = ["-a", query]
+    process.standardOutput = Pipe()
+    process.standardError = Pipe()
+    try? process.run()
+    process.waitUntilExit()
+    Thread.sleep(forTimeInterval: 1.0)
+
+    let opened = matchingApps(query)
+    if let exact = opened.first(where: {
+        ($0.localizedName ?? "").localizedCaseInsensitiveCompare(query) == .orderedSame ||
+        ($0.bundleIdentifier ?? "").localizedCaseInsensitiveCompare(query) == .orderedSame
+    }) {
+        return exact
+    }
+    if let first = opened.first {
+        return first
+    }
+
+    print("{\"ok\":false,\"error\":\"app-not-found\",\"query\":\(q(query))}")
+    exit(1)
+}
+
+func screenInfo(_ screen: NSScreen) -> (id: CGDirectDisplayID, bounds: CGRect) {
+    let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+    let id = CGDirectDisplayID(number?.uint32Value ?? 0)
+    return (id, CGDisplayBounds(id))
+}
+
+func requireScreen(_ query: String) -> NSScreen {
+    let needle = query.isEmpty ? "Living Room" : query
+    if let screen = NSScreen.screens.first(where: { $0.localizedName.localizedCaseInsensitiveContains(needle) }) {
+        return screen
+    }
+    let names = NSScreen.screens.map { $0.localizedName }.joined(separator: ", ")
+    print("{\"ok\":false,\"error\":\"display-not-found\",\"display\":\(q(needle)),\"available\":\(q(names))}")
+    exit(2)
+}
+
+func axApp(_ app: NSRunningApplication) -> AXUIElement {
+    return AXUIElementCreateApplication(app.processIdentifier)
+}
+
+func windows(_ app: NSRunningApplication) -> [AXUIElement] {
+    return (attr(axApp(app), kAXWindowsAttribute) as? [AXUIElement]) ?? []
+}
+
+func bestWindow(_ app: NSRunningApplication) -> AXUIElement? {
+    let ax = axApp(app)
+    let focusedRaw = attr(ax, kAXFocusedWindowAttribute)
+    if let focusedRaw {
+        return (focusedRaw as! AXUIElement)
+    }
+    let all = (attr(ax, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    return all.first(where: { text(attr($0, kAXMinimizedAttribute)) != "1" }) ?? all.first
+}
+
+func rectForPreset(bounds: CGRect, preset: String, margin: CGFloat) -> CGRect {
+    let usable = bounds.insetBy(dx: margin, dy: margin)
+    switch preset.lowercased() {
+    case "left":
+        return CGRect(x: usable.minX, y: usable.minY, width: usable.width / 2, height: usable.height)
+    case "right":
+        return CGRect(x: usable.midX, y: usable.minY, width: usable.width / 2, height: usable.height)
+    case "top":
+        return CGRect(x: usable.minX, y: usable.minY, width: usable.width, height: usable.height / 2)
+    case "bottom":
+        return CGRect(x: usable.minX, y: usable.midY, width: usable.width, height: usable.height / 2)
+    case "center":
+        let width = min(usable.width, 1200)
+        let height = min(usable.height, 800)
+        return CGRect(x: usable.midX - width / 2, y: usable.midY - height / 2, width: width, height: height)
+    default:
+        return usable
+    }
+}
+
+func moveWindow(appQuery: String, displayQuery: String, preset: String, marginValue: String) {
+    let margin = CGFloat(Double(marginValue) ?? 40)
+    let app = requireApp(appQuery)
+    app.activate()
+    Thread.sleep(forTimeInterval: 0.3)
+    let screen = requireScreen(displayQuery)
+    let (_, bounds) = screenInfo(screen)
+
+    guard let window = bestWindow(app) else {
+        print("{\"ok\":false,\"error\":\"window-not-found\",\"app\":\(q(app.localizedName ?? appQuery))}")
+        exit(1)
+    }
+
+    let rect = rectForPreset(bounds: bounds, preset: preset, margin: margin)
+    let sizeOK = setAttr(window, kAXSizeAttribute, axSize(rect.size))
+    Thread.sleep(forTimeInterval: 0.1)
+    let posOK = setAttr(window, kAXPositionAttribute, axPoint(rect.origin))
+    Thread.sleep(forTimeInterval: 0.2)
+    let finalPosition = readPoint(attr(window, kAXPositionAttribute)) ?? CGPoint(x: -99999, y: -99999)
+    let finalSize = readSize(attr(window, kAXSizeAttribute)) ?? CGSize(width: -1, height: -1)
+
+    print("{\"ok\":\(sizeOK && posOK),\"app\":\(q(app.localizedName ?? appQuery)),\"display\":\(q(screen.localizedName)),\"preset\":\(q(preset)),\"display_bounds\":{\"x\":\(Int(bounds.minX)),\"y\":\(Int(bounds.minY)),\"w\":\(Int(bounds.width)),\"h\":\(Int(bounds.height))},\"position\":{\"x\":\(Int(finalPosition.x)),\"y\":\(Int(finalPosition.y))},\"size\":{\"w\":\(Int(finalSize.width)),\"h\":\(Int(finalSize.height))}}")
+    exit(sizeOK && posOK ? 0 : 1)
+}
+
+func dumpAX(_ el: AXUIElement, _ depth: Int, _ maxDepth: Int) {
+    if depth > maxDepth { return }
+    let role = text(attr(el, kAXRoleAttribute))
+    let desc = text(attr(el, kAXDescriptionAttribute))
+    let title = text(attr(el, kAXTitleAttribute))
+    let value = text(attr(el, kAXValueAttribute))
+    let ident = text(attr(el, kAXIdentifierAttribute))
+    if !role.isEmpty || !desc.isEmpty || !title.isEmpty || !value.isEmpty || !ident.isEmpty {
+        print(String(repeating: "  ", count: depth) + "role=\(role) desc=\(desc) title=\(title) value=\(value) id=\(ident)")
+    }
+    for child in children(el) {
+        dumpAX(child, depth + 1, maxDepth)
+    }
+}
+
+switch command {
+case "screens":
+    print("[")
+    for (idx, screen) in NSScreen.screens.enumerated() {
+        let (id, bounds) = screenInfo(screen)
+        let comma = idx == NSScreen.screens.count - 1 ? "" : ","
+        print("  {\"index\":\(idx),\"id\":\(id),\"name\":\(q(screen.localizedName)),\"frame\":{\"x\":\(Int(screen.frame.minX)),\"y\":\(Int(screen.frame.minY)),\"w\":\(Int(screen.frame.width)),\"h\":\(Int(screen.frame.height))},\"cg_bounds\":{\"x\":\(Int(bounds.minX)),\"y\":\(Int(bounds.minY)),\"w\":\(Int(bounds.width)),\"h\":\(Int(bounds.height))}}\(comma)")
+    }
+    print("]")
+case "apps":
+    let apps = matchingApps(arg1)
+    print("[")
+    for (idx, app) in apps.enumerated() {
+        let comma = idx == apps.count - 1 ? "" : ","
+        print("  {\"pid\":\(app.processIdentifier),\"name\":\(q(app.localizedName ?? "")),\"bundle_id\":\(q(app.bundleIdentifier ?? "")),\"path\":\(q(app.bundleURL?.path ?? ""))}\(comma)")
+    }
+    print("]")
+case "windows":
+    requireArg(arg1, "app-query")
+    let app = requireApp(arg1)
+    let wins = windows(app)
+    print("[")
+    for (idx, window) in wins.enumerated() {
+        let pos = readPoint(attr(window, kAXPositionAttribute)) ?? CGPoint(x: -99999, y: -99999)
+        let size = readSize(attr(window, kAXSizeAttribute)) ?? CGSize(width: -1, height: -1)
+        let comma = idx == wins.count - 1 ? "" : ","
+        print("  {\"index\":\(idx),\"title\":\(q(text(attr(window, kAXTitleAttribute)))),\"role\":\(q(text(attr(window, kAXRoleAttribute)))),\"minimized\":\(q(text(attr(window, kAXMinimizedAttribute)))),\"position\":{\"x\":\(Int(pos.x)),\"y\":\(Int(pos.y))},\"size\":{\"w\":\(Int(size.width)),\"h\":\(Int(size.height))}}\(comma)")
+    }
+    print("]")
+case "focus":
+    requireArg(arg1, "app-query")
+    let app = requireApp(arg1)
+    let ok = app.activate()
+    print("{\"ok\":\(ok),\"app\":\(q(app.localizedName ?? arg1)),\"pid\":\(app.processIdentifier)}")
+    exit(ok ? 0 : 1)
+case "move":
+    requireArg(arg1, "app-query")
+    moveWindow(appQuery: arg1, displayQuery: arg2.isEmpty ? "Living Room" : arg2, preset: "full", marginValue: arg3.isEmpty ? "40" : arg3)
+case "place":
+    requireArg(arg1, "app-query")
+    moveWindow(appQuery: arg1, displayQuery: arg2.isEmpty ? "Living Room" : arg2, preset: arg3.isEmpty ? "full" : arg3, marginValue: arg4.isEmpty ? "40" : arg4)
+case "ax-dump":
+    requireArg(arg1, "app-query")
+    let app = requireApp(arg1)
+    let depth = Int(arg2) ?? 5
+    dumpAX(axApp(app), 0, depth)
+case "press":
+    requireArg(arg1, "app-query")
+    requireArg(arg2, "button-text")
+    let app = requireApp(arg1)
+    app.activate()
+    Thread.sleep(forTimeInterval: 0.3)
+    let root = axApp(app)
+    guard let control = find(root, where: {
+        text(attr($0, kAXDescriptionAttribute)).localizedCaseInsensitiveContains(arg2) ||
+        text(attr($0, kAXTitleAttribute)).localizedCaseInsensitiveContains(arg2) ||
+        text(attr($0, kAXValueAttribute)).localizedCaseInsensitiveContains(arg2)
+    }) else {
+        print("{\"ok\":false,\"error\":\"control-not-found\",\"app\":\(q(app.localizedName ?? arg1)),\"query\":\(q(arg2))}")
+        exit(1)
+    }
+    let label = text(attr(control, kAXDescriptionAttribute))
+    let title = text(attr(control, kAXTitleAttribute))
+    let ok = press(control)
+    print("{\"ok\":\(ok),\"app\":\(q(app.localizedName ?? arg1)),\"pressed\":{\"description\":\(q(label)),\"title\":\(q(title))}}")
+    exit(ok ? 0 : 1)
+default:
+    exit(64)
+}
+SWIFT

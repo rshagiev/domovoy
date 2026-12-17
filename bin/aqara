@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Aqara Agent MCP. Credentials are read from the user's macOS Keychain."""
+import argparse
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/homekit-agent/scripts"))
+from aqara_remote import AqaraRemote
+
+queries = {"homes": "all_homes_inquiry", "rooms": "position_base_inquiry",
+           "devices": "device_base_inquiry", "status": "device_status_inquiry"}
+parser = argparse.ArgumentParser()
+parser.add_argument("backend", choices=["remote"])
+parser.add_argument("action", choices=[*queries, "tools", "call"])
+parser.add_argument("name", nargs="?")
+parser.add_argument("arguments", nargs="?", default="{}")
+args = parser.parse_args()
+if args.action == "call" and not args.name:
+    parser.error("call requires a tool name")
+try:
+    remote = AqaraRemote()
+    response = (remote.rpc("tools/list", {}) if args.action == "tools" else
+                remote.call(queries.get(args.action, args.name), json.loads(args.arguments)))
+    print(json.dumps(response["result"], ensure_ascii=False))
+except Exception as error:
+    sys.exit(f"Aqara request failed ({type(error).__name__}). Check Keychain and connectivity.")

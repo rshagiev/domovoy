@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec ./skills/homekit-agent/scripts/appletv_agent.py "$@"

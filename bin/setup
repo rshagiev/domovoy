@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+umask 077
+mkdir -p config
+for file in examples/home-*.json; do
+    case "$file" in *home-devices.json) continue ;; esac
+    dest=config/${file##*/}
+    if [ ! -e "$dest" ]; then cp -n "$file" "$dest"; fi
+done
+if [ -f config/home-devices.json ]; then ./bin/home devices; else echo "Run ./bin/map-home when ready."; fi
+if command -v homeclaw-cli >/dev/null; then
+    homeclaw-cli status --json
+else
+    echo "Install and open HomeClaw on macOS to read Apple Home."
+fi

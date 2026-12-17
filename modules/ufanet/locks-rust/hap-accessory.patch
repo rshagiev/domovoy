@@ -1,0 +1,119 @@
+--- a/src/storage/accessory_database.rs
++++ b/src/storage/accessory_database.rs
+@@ -16,6 +16,9 @@
+ /// `AccessoryDatabase` is a wrapper type holding a list of accessories.
+ pub struct AccessoryDatabase {
+     pub accessories: Vec<pointer::Accessory>,
++    // Published AIDs are immutable. Resolve them without locking unrelated
++    // accessories, then release the database before awaiting device I/O.
++    ids: Vec<u64>,
+     event_emitter: pointer::EventEmitter,
+ }
+
+@@ -24,6 +27,7 @@
+     pub fn new(event_emitter: pointer::EventEmitter) -> AccessoryDatabase {
+         AccessoryDatabase {
+             accessories: Vec::new(),
++            ids: Vec::new(),
+             event_emitter,
+         }
+     }
+@@ -33,6 +37,7 @@
+         let mut accessory = accessory;
+         accessory.set_event_emitter_on_characteristics(Some(self.event_emitter.clone()));
+
++        self.ids.push(accessory.get_id());
+         let accessory = Arc::new(Mutex::new(accessory));
+         self.accessories.push(accessory.clone());
+         // TODO: some error handling here?
+@@ -56,16 +61,22 @@
+
+         if let Some(i) = remove {
+             self.accessories.remove(i);
++            self.ids.remove(i);
+
+             return Ok(());
+         }
+
+         Err(Error::AccessoryNotFound)
++    }
++
++    pub fn by_id(&self, aid: u64) -> Result<pointer::Accessory> {
++        self.ids.iter().position(|&id| id == aid)
++            .and_then(|i| self.accessories.get(i)).cloned().ok_or(Error::AccessoryNotFound)
+     }
+
+     /// Reads the value of a characteristic.
+     pub(crate) async fn read_characteristic(
+-        &self,
++        database: &pointer::AccessoryDatabase,
+         aid: u64,
+         iid: u64,
+         meta: bool,
+@@ -89,7 +100,8 @@
+             status: Some(0),
+         };
+
+-        'l: for accessory in self.accessories.iter() {
++        let accessory = database.lock().await.by_id(aid)?;
++        'l: {
+             let mut a = accessory.lock().await;
+             if a.get_id() == aid {
+                 for service in a.get_mut_services() {
+@@ -130,7 +142,7 @@
+
+     /// Writes the value of a characteristic.
+     pub(crate) async fn write_characteristic(
+-        &mut self,
++        database: &pointer::AccessoryDatabase,
+         write_object: WriteObject,
+         event_subscriptions: &pointer::EventSubscriptions,
+     ) -> Result<WriteResponseObject> {
+@@ -140,7 +152,8 @@
+             status: 0,
+         };
+
+-        'l: for accessory in self.accessories.iter_mut() {
++        let accessory = database.lock().await.by_id(write_object.aid)?;
++        'l: {
+             let mut a = accessory.lock().await;
+             if a.get_id() == write_object.aid {
+                 for service in a.get_mut_services() {
+--- a/src/transport/http/handler/characteristics.rs
++++ b/src/transport/http/handler/characteristics.rs
+@@ -6,6 +6,7 @@
+
+ use crate::{
+     pointer,
++    storage::accessory_database::AccessoryDatabase,
+     transport::http::{
+         handler::JsonHandlerExt,
+         json_response,
+@@ -60,10 +61,9 @@
+                     let aid = id_pair[0].parse::<u64>()?;
+                     let iid = id_pair[1].parse::<u64>()?;
+
+-                    let res_object = match accessory_database
+-                        .lock()
+-                        .await
+-                        .read_characteristic(aid, iid, f_meta, f_perms, f_type, f_ev)
++                    let res_object = match AccessoryDatabase::read_characteristic(
++                        &accessory_database, aid, iid, f_meta, f_perms, f_type, f_ev,
++                    )
+                         .await
+                     {
+                         Ok(mut res_object) => {
+@@ -147,10 +147,9 @@
+             for c in write_body.characteristics {
+                 let iid = c.iid;
+                 let aid = c.aid;
+-                let res_object = match accessories
+-                    .lock()
+-                    .await
+-                    .write_characteristic(c, &event_subscriptions)
++                let res_object = match AccessoryDatabase::write_characteristic(
++                    &accessories, c, &event_subscriptions,
++                )
+                     .await
+                 {
+                     Ok(res_object) => {

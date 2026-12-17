@@ -1,0 +1,33 @@
+[package]
+name = "ufanet-stream"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[dependencies]
+libc = "0.2"
+fdk-aac-sys = "0.5.0"
+libsrtp = "0.1"
+base64 = "0.22"
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# Optimize the per-packet code without growing the TLS or codec paths.
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.sha1]
+opt-level = 3
+
+[profile.release.package.libsrtp]
+opt-level = 3

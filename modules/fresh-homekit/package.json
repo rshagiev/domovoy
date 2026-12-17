@@ -1,0 +1,1 @@
+{"name":"domovoy-fresh-homekit","private":true,"type":"commonjs","scripts":{"test":"node --test"},"dependencies":{"@homebridge/hap-nodejs":"2.3.1"}}
