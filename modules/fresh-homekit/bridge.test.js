@@ -17,4 +17,17 @@ test('persist a unique identity and exercise HAP against a fake driver',async t=
   await ch.handleSetRequest(true)
   assert.equal(await request(d,true),true)
   await assert.rejects(request({...d,binary:'/usr/bin/false'},true))
+  const purifier = {...d,kind:'purifier',binary:dir+'/purifier',profile:dir+'/profile'}
+  fs.writeFileSync(purifier.binary,`#!/bin/sh
+exec 0<&-
+case "$1" in
+on) echo '{"ok":true,"status":{"power":true}}' ;;
+*) echo '{"ok":true,"status":{"power":false}}' ;;
+esac
+`,{mode:0o700})
+  assert.equal(await request(purifier),false)
+  assert.equal(await request(purifier,true),true)
+  assert.equal(await request(purifier,false),false)
+  await assert.rejects(request({...d,binary:purifier.binary},true),/Unconfirmed/)
+
 })

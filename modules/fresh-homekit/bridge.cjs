@@ -35,7 +35,8 @@ function request(device, power) {
       } catch (e) { reject(e) }
     })
     child.stdin.on('error',reject)
-    child.stdin.end(write && device.kind==='aircon' ? JSON.stringify({power:Number(power)}) : '')
+    if (write && device.kind==='aircon') child.stdin.end(JSON.stringify({power:Number(power)}))
+    else child.stdin.end()
   })
 }
 
