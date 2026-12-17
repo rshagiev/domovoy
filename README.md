@@ -6,6 +6,8 @@ Domovoy gives **AI agents** command-line access to home devices and exposes thos
 
 [Connect an agent to an existing Apple Home](docs/agents.md) · [Run a standalone Rust driver](modules/README.md) · [Install on Keenetic](docs/router.md)
 
+[See how the agent, router and Apple Home connect ↓](#where-the-agent-runs-and-how-it-reaches-devices)
+
 ## Device support
 
 | Device | How Domovoy connects | What you can do |
@@ -31,24 +33,53 @@ After [Xiaomi enrollment](docs/agents.md#aqara-xiaomi-and-roborock), each call r
 
 The agent compares readings and interprets the live image. Domovoy does not monitor the camera in the background.
 
-## How Apple Home reaches the devices
+## Where the agent runs and how it reaches devices
 
 ```mermaid
+---
+config:
+  flowchart:
+    nodeSpacing: 22
+    rankSpacing: 36
+    subGraphTitleMargin:
+      bottom: 14
+---
 flowchart TB
-  H[Apple Home]
-  H -->|HomeKit| C[Climate bridge]
-  H -->|Matter| V[Vacuum bridge]
-  H -->|HomeKit| U[Intercom bridge]
-  C --> X[Xiaomi purifier]
-  C --> R[Royal Clima AC]
-  V --> S[Roborock S7]
-  U --> P[Ufanet cloud]
-  style H fill:#215c51,color:#fff,stroke:#215c51
-  classDef bridge fill:#ebf6f1,color:#124538,stroke:#88b6a7
-  class C,V,U bridge
+  subgraph Mac["Mac · macOS"]
+    A["AI agent"] --> D["Local drivers"]
+    A --> V["Speech"]
+    A --> H["HomeClaw · Home.app"]
+  end
+  D -->|miIO| X["Xiaomi purifier"]
+  V -->|AirPlay 2| P["HomePods"]
+  H --> AH["Apple Home"]
+  I["iPhone · Siri"] --> AH
+  subgraph K[" "]
+    Router["Keenetic KN-1012 · Rust"]
+    C["Climate bridge"]
+    R["Vacuum bridge"]
+    U["Intercom bridge"]
+  end
+  AH --> Router
+  Router -->|HomeKit| C
+  Router -->|Matter| R
+  Router -->|HomeKit| U
+  C --> X
+  C --> AC["Royal Clima"]
+  R --> S["Roborock S7"]
+  U --> F["Ufanet cloud"]
+  style A fill:#234f91,color:#fff,stroke:#234f91
+  style AH fill:#215c51,color:#fff,stroke:#215c51
+  style Mac fill:#eef3fb,color:#193352,stroke:#9bafcb
+  style Router fill:#215c51,color:#fff,stroke:#215c51
+  style K fill:#ebf6f1,color:#124538,stroke:#88b6a7
 ```
 
-The three bridges run on the router and stay available when the Mac sleeps. For example, when you select **Kitchen** in Apple Home, the Matter bridge maps that room to a segment ID on the S7's saved map and sends the cleaning command over the LAN.
+**Direct control.** On the Mac, the agent can read PM2.5 from Xiaomi over miIO, set the AC temperature over Broadlink UDP or send a room ID to the S7. These calls go straight to the device over the LAN. The agent can also speak through two HomePods over AirPlay 2.
+
+**Through Apple Home.** The agent uses HomeClaw for accessory reads and writes, and Home.app for live camera video. An iPhone or Siri can use the same Apple Home accessories independently. When you select **Kitchen**, the Matter bridge on the router translates the room into a segment ID on the S7’s map.
+
+**Coming soon · Agent tools on the router.** The Rust bridges already work while the Mac sleeps. We plan to move the agent’s local device tools onto the Keenetic so it can issue LAN commands without an always-on Mac. HomeClaw and the Home.app viewer currently require macOS.
 
 **Pairing limits.** The [Rust climate bridge](modules/main-hap-rust/) reuses existing Homebridge pairings. For a new installation, the [Node.js bridge](modules/fresh-homekit/) exposes power switches. Fresh S7 commissioning uses development credentials. [Ufanet HomeKit migration](modules/ufanet/docs/migration.md) needs a compatible two-panel layout and talkback needs push profiles. The camera relay works independently.
 
