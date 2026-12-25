@@ -1,8 +1,10 @@
 # Domovoy
 
-*A friendly spirit that runs on your router and talks to your devices.* · [Русский](README.ru.md)
+**Give your AI agent and Apple Home a common language for your devices.**
 
-Domovoy gives **AI agents** command-line access to home devices and exposes those devices to **Apple Home** through HomeKit and Matter. The Rust drivers and bridges run on a Keenetic Giga KN-1012 with 512 MiB of RAM. The agent tools run on macOS.
+[Русский](README.ru.md)
+
+Ask an agent to check the air, adjust the AC, or start a robot vacuum. Domovoy connects supported devices through native Rust drivers, HomeKit and Matter, with command-line tools on macOS. The bridges run on a Keenetic Giga KN-1012 with just 512 MiB of RAM.
 
 [Connect an agent to an existing Apple Home](docs/agents.md) · [Run a standalone Rust driver](modules/README.md) · [Install on Keenetic](docs/router.md)
 
